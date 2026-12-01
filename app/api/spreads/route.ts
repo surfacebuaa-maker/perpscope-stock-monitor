@@ -1,6 +1,6 @@
 import { STOCK_CATALOG, type StockRegion } from "@/lib/stock-catalog";
 import { activeHyperliquidMarkets } from "@/lib/hyperliquid-market.mjs";
-import { fetchKoreanCloses } from "@/lib/korean-market.mjs";
+import { fetchKoreanCloses, type KoreanCloseReference } from "@/lib/korean-market.mjs";
 import { fetchUsCloses } from "@/lib/us-close.mjs";
 import { publishedUsHistory } from "@/lib/published-us-history.mjs";
 
@@ -30,6 +30,7 @@ type CloseResult = {
   closes: Map<string, number>;
   sources: Map<string, string>;
   asOf: string | null;
+  krCloseReference: KoreanCloseReference | null;
   usRegularCloseLocal: string | null;
   errors: string[];
 };
@@ -392,6 +393,7 @@ async function fetchUnifiedCloses(): Promise<CloseResult> {
     closes: new Map([...us.closes, ...korean.closes]),
     sources: new Map([...us.sources, ...korean.sources]),
     asOf: [us.asOf, korean.asOf].filter(Boolean).join(" · ") || null,
+    krCloseReference: korean.reference,
     usRegularCloseLocal: us.usRegularCloseLocal,
     errors: [...us.errors, ...korean.errors],
   };
@@ -481,6 +483,7 @@ async function buildSnapshot(): Promise<JsonRecord> {
     market,
     closeProvider: "Nasdaq / KRX",
     closeAsOf: closeResult.asOf,
+    krCloseReference: closeResult.krCloseReference,
     usRegularCloseLocal: closeResult.usRegularCloseLocal,
     rows,
     venues: Object.values(EXCHANGE_LABELS),

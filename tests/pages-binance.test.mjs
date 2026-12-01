@@ -129,3 +129,34 @@ test("Nasdaq half-day cutoff applies even when the exchange schedule is unavaila
   app.tick("2026-11-27T18:00:00Z");
   assert.deepEqual(app.rows().map((row) => row.region), ["KR"]);
 });
+
+test("browser Binance quotes respect the delayed KRX close and the date on the published daily bar", async () => {
+  const regularCloseAt = "2026-11-19T16:30:00+09:00";
+  const source = snapshot("2026-11-19T15:29:00+09:00");
+  source.krCloseReference = { regularCloseAt, nativeCloses: { SAMSUNG: { date: "2026-11-18", close: 75000 } } };
+  const app = await browser(source, "2026-11-19T15:40:00+09:00");
+  assert.ok(app.rows().some((row) => row.region === "KR"));
+  app.tick(regularCloseAt);
+  await app.refresh();
+  assert.deepEqual(app.rows().map((row) => row.region), ["US"]);
+
+  source.generatedAt = ts("2026-11-19T16:31:00+09:00");
+  app.tick("2026-11-19T16:32:00+09:00");
+  app.setSnapshot(source);
+  await app.refresh();
+  assert.deepEqual(app.rows().map((row) => row.region), ["US"]);
+  source.krCloseReference.nativeCloses.SAMSUNG.date = "2026-11-19";
+  app.setSnapshot(source);
+  await app.refresh();
+  assert.ok(app.rows().some((row) => row.region === "KR"));
+});
+
+test("a covered market holiday can use the previous trading day's KRX close after 15:30", async () => {
+  const source = snapshot("2026-12-25T15:32:00+09:00");
+  source.krCloseReference = {
+    regularCloseAt: "2026-12-24T15:30:00+09:00", calendarThrough: "2026-12-28T08:00:00+09:00",
+    nativeCloses: { SAMSUNG: { date: "2026-12-24", close: 75000 } },
+  };
+  const app = await browser(source, "2026-12-25T15:33:00+09:00");
+  assert.ok(app.rows().some((row) => row.region === "KR"));
+});

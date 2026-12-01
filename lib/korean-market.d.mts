@@ -4,17 +4,28 @@ export type KoreanCatalogItem = {
   referenceSymbol?: string;
 };
 
+export type KoreanCloseReference = {
+  usdKrw: number;
+  fxAsOf: string;
+  fxRound: number | null;
+  fxSource: string;
+  regularCloseAt: string;
+  calendarThrough: string;
+  nativeCloses: Record<string, { date: string; close: number }>;
+};
+
 export type KoreanCloseResult = {
   closes: Map<string, number>;
   sources: Map<string, string>;
   asOf: string | null;
   usdKrw: number | null;
+  reference: KoreanCloseReference | null;
   errors: string[];
 };
 
 export function selectLastCompletedKoreanClose(
   rows: unknown,
-  now?: number,
+  date: string,
 ): { date: string; close: number } | null;
 
 export function koreanCloseInUsd(closeKrw: number, usdKrw: number): number | null;

@@ -60,11 +60,25 @@ const newYorkTime = new Intl.DateTimeFormat("sv-SE", {
 function lastCloseDay(at, region, settlement = false) {
   const parts = Object.fromEntries(marketClocks[region].formatToParts(at).map(({ type, value }) => [type, value]));
   let day = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day));
-  // The KRX collector waits five minutes after 15:30 for its daily bar.
+  // Older snapshots only recorded an estimated KRX settlement time.
   const cutoff = region === "KR" ? (settlement ? 15 * 60 + 35 : 15 * 60 + 30) : 16 * 60;
   if (Number(parts.hour) * 60 + Number(parts.minute) < cutoff) day -= DAY;
   while ([0, 6].includes(new Date(day).getUTCDay())) day -= DAY;
   return day;
+}
+
+function koreanReferenceCurrent(snapshot, now) {
+  const reference = snapshot.krCloseReference;
+  const cutoff = Date.parse(reference?.regularCloseAt);
+  if (!Number.isFinite(cutoff)) {
+    return lastCloseDay(snapshot.generatedAt, "KR", true) === lastCloseDay(now, "KR");
+  }
+  if (now < cutoff) return true;
+  if (snapshot.generatedAt < cutoff) return false;
+  const publishedDay = Date.parse(reference.regularCloseAt.slice(0, 10));
+  const requiredDay = now < Date.parse(reference.calendarThrough) ? publishedDay : Math.max(publishedDay, lastCloseDay(now, "KR"));
+  const closes = Object.values(reference.nativeCloses);
+  return closes.length > 0 && closes.every(({ date }) => Date.parse(date) === requiredDay);
 }
 
 function snapshotWindow(snapshot, now = Date.now()) {
@@ -76,7 +90,7 @@ function snapshotWindow(snapshot, now = Date.now()) {
   const crossedNasdaqClose = nasdaqCutoff && newYorkTime.format(now).replace(" ", "T") >= nasdaqCutoff;
   const US = !crossedNasdaqClose && !(scheduledClose > start && scheduledClose <= now)
     && lastCloseDay(start, "US") === lastCloseDay(now, "US");
-  const KR = lastCloseDay(start, "KR", true) === lastCloseDay(now, "KR");
+  const KR = koreanReferenceCurrent(snapshot, now);
   return { US, KR, historical: age >= 3 * REFRESH || !US || !KR };
 }
 
