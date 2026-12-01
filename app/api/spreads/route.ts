@@ -2,6 +2,7 @@ import { STOCK_CATALOG, type StockRegion } from "@/lib/stock-catalog";
 import { activeHyperliquidMarkets } from "@/lib/hyperliquid-market.mjs";
 import { fetchKoreanCloses } from "@/lib/korean-market.mjs";
 import { fetchUsCloses } from "@/lib/us-close.mjs";
+import { publishedUsHistory } from "@/lib/published-us-history.mjs";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -383,7 +384,10 @@ async function fetchPrices(instruments: Instrument[]): Promise<{ quotes: Map<str
 
 async function fetchUnifiedCloses(): Promise<CloseResult> {
   const options = { catalog: STOCK_CATALOG, fetchJson };
-  const [us, korean] = await Promise.all([fetchUsCloses(options), fetchKoreanCloses(options)]);
+  const [us, korean] = await Promise.all([
+    fetchUsCloses({ ...options, loadPublishedCloses: publishedUsHistory(fetchJson).load }),
+    fetchKoreanCloses(options),
+  ]);
   return {
     closes: new Map([...us.closes, ...korean.closes]),
     sources: new Map([...us.sources, ...korean.sources]),

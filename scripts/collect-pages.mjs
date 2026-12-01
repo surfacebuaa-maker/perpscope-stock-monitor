@@ -1,6 +1,7 @@
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { fetchKoreanCloses } from "../lib/korean-market.mjs";
 import { fetchUsCloses } from "../lib/us-close.mjs";
+import { publishedUsHistory, US_HISTORY_METHOD } from "../lib/published-us-history.mjs";
 
 const SOURCE_SITE = "https://perpscope-spread-monitor.surface-buaa139523.chatgpt.site/api/spreads?v=7";
 const OUTPUT = new URL("../github-pages/data.json", import.meta.url);
@@ -81,12 +82,16 @@ function fallbackMarketState() {
 
 async function fetchUnifiedCloses(catalog) {
   const options = { catalog, fetchJson };
-  const [us, korean] = await Promise.all([fetchUsCloses(options), fetchKoreanCloses(options)]);
+  const history = publishedUsHistory(fetchJson);
+  const [us, korean] = await Promise.all([
+    fetchUsCloses({ ...options, loadPublishedCloses: history.load }), fetchKoreanCloses(options),
+  ]);
   return {
     closes: new Map([...us.closes, ...korean.closes]),
     sources: new Map([...us.sources, ...korean.sources]),
     asOf: [us.asOf, korean.asOf].filter(Boolean).join(" · ") || null,
     usRegularCloseLocal: us.usRegularCloseLocal,
+    usCloseHistory: us.closes.size ? { method: US_HISTORY_METHOD, sessionDay: us.sessionDay, verifiedAt: history.verifiedAt } : null,
     errors: [...us.errors, ...korean.errors],
   };
 }
@@ -265,6 +270,7 @@ const snapshot = {
   closeProvider: "Nasdaq / KRX",
   closeAsOf: closeResult.asOf,
   usRegularCloseLocal: closeResult.usRegularCloseLocal,
+  usCloseHistory: closeResult.usCloseHistory,
   rows,
   venues: ["Binance", "Bitget", "Gate", "Bybit", "OKX", "Hyperliquid"],
   activeVenues: new Set(rows.map((row) => row.exchange)).size,
