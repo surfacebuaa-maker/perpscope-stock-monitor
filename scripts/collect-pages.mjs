@@ -1,5 +1,6 @@
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { fetchKoreanCloses } from "../lib/korean-market.mjs";
+import { fetchUsCloses } from "../lib/us-close.mjs";
 
 const SOURCE_SITE = "https://perpscope-spread-monitor.surface-buaa139523.chatgpt.site/api/spreads?v=7";
 const OUTPUT = new URL("../github-pages/data.json", import.meta.url);
@@ -19,15 +20,9 @@ const ALIASES = {
   VRTXSTOCK: "VRTX", WENSTOCK: "WEN",
 };
 
-const CLOSE_SYMBOLS = { BRKB: "BRK/B" };
-
 function numeric(value) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function marketNumber(value) {
-  return numeric(String(value ?? "").replaceAll("$", "").replaceAll(",", "").replaceAll("%", "").trim());
 }
 
 function directCanonical(raw) {
@@ -84,46 +79,15 @@ function fallbackMarketState() {
   return { open, label: open ? "美股开市 · 等待休市" : "美股休市 · 监控中", nextTransitionAt: null, source: "fallback" };
 }
 
-async function fetchUnifiedCloses(marketOpen, catalog) {
-  const headers = {
-    "accept-language": "en-US,en;q=0.9",
-    origin: "https://www.nasdaq.com",
-    referer: "https://www.nasdaq.com/market-activity/stocks/screener",
-    "user-agent": "Mozilla/5.0",
-  };
-  const [stocks, etfs, korean] = await Promise.all([
-    attempt("Nasdaq 股票收盘价", fetchJson("https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=10000&download=true", { headers })),
-    attempt("Nasdaq ETF 收盘价", fetchJson("https://api.nasdaq.com/api/screener/etf?tableonly=true&limit=10000&download=true", { headers })),
-    fetchKoreanCloses({ catalog, fetchJson }),
-  ]);
-  const stockData = stocks.value?.data ?? {};
-  const etfEnvelope = etfs.value?.data ?? {};
-  const etfData = etfEnvelope.data ?? {};
-  const rows = [
-    ...((stockData.rows ?? []).map((row) => ({ symbol: row.symbol, last: marketNumber(row.lastsale), change: marketNumber(row.netchange) }))),
-    ...((etfData.rows ?? []).map((row) => ({ symbol: row.symbol, last: marketNumber(row.lastSalePrice), change: marketNumber(row.netChange) }))),
-  ];
-  const byMarketSymbol = new Map();
-  for (const row of rows) {
-    if (!row.symbol || row.last <= 0) continue;
-    const close = marketOpen ? row.last - row.change : row.last;
-    if (close > 0) byMarketSymbol.set(String(row.symbol).toUpperCase(), close);
-  }
-
-  const closes = new Map(korean.closes);
-  const sources = new Map(korean.sources);
-  for (const [canonical, item] of catalog) {
-    if (item.region !== "US" || item.name.includes("主题合约")) continue;
-    const close = byMarketSymbol.get(CLOSE_SYMBOLS[canonical] ?? canonical);
-    if (!close) continue;
-    closes.set(canonical, close);
-    sources.set(canonical, "Nasdaq");
-  }
+async function fetchUnifiedCloses(catalog) {
+  const options = { catalog, fetchJson };
+  const [us, korean] = await Promise.all([fetchUsCloses(options), fetchKoreanCloses(options)]);
   return {
-    closes,
-    sources,
-    asOf: [stockData.dataAsOf ?? etfEnvelope.dataAsOf, korean.asOf].filter(Boolean).join(" · ") || null,
-    errors: [stocks.error, etfs.error, ...korean.errors].filter(Boolean),
+    closes: new Map([...us.closes, ...korean.closes]),
+    sources: new Map([...us.sources, ...korean.sources]),
+    asOf: [us.asOf, korean.asOf].filter(Boolean).join(" · ") || null,
+    usRegularCloseLocal: us.usRegularCloseLocal,
+    errors: [...us.errors, ...korean.errors],
   };
 }
 
@@ -262,7 +226,7 @@ if (market.open && process.env.GITHUB_EVENT_NAME === "schedule") {
   process.exit(0);
 }
 
-const closeResult = await fetchUnifiedCloses(Boolean(market.open), catalog);
+const closeResult = await fetchUnifiedCloses(catalog);
 const [binance, bitget, gate] = await Promise.all([
   attempt("Binance", fetchBinance(catalog, closeResult.closes, closeResult.sources)),
   attempt("Bitget", fetchBitget(catalog, closeResult.closes, closeResult.sources)),
@@ -300,6 +264,7 @@ const snapshot = {
   market,
   closeProvider: "Nasdaq / KRX",
   closeAsOf: closeResult.asOf,
+  usRegularCloseLocal: closeResult.usRegularCloseLocal,
   rows,
   venues: ["Binance", "Bitget", "Gate", "Bybit", "OKX", "Hyperliquid"],
   activeVenues: new Set(rows.map((row) => row.exchange)).size,

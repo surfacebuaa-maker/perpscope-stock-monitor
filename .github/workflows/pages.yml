@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Test GitHub Pages data transforms
-        run: node --test tests/korean-market.test.mjs
+        run: node --test tests/korean-market.test.mjs tests/us-close.test.mjs tests/pages-binance.test.mjs
       - id: market
         name: Collect exchange quotes
         run: node scripts/collect-pages.mjs

@@ -26,8 +26,8 @@ test("server-renders the PerpScope dashboard", async () => {
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
 
   const html = await response.text();
-  assert.match(html, /<title>PerpScope — 股票合约价差监控<\/title>/);
-  assert.match(html, /价差，一眼排清。/);
+  assert.match(html, /<title>PerpScope — 股票合约收盘偏离监控<\/title>/);
+  assert.match(html, /偏离收盘，一眼排清。/);
   assert.match(html, /Binance · Bitget · Gate · Bybit · OKX · Hyperliquid/);
   assert.match(html, /property="og:image"/);
   assert.doesNotMatch(html, /codex-preview|SkeletonPreview|react-loading-skeleton/);

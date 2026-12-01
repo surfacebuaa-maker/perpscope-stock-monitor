@@ -1,5 +1,9 @@
 const state = {
   snapshot: null,
+  browserRows: [],
+  binanceError: "",
+  loadError: "",
+  displayKey: "",
   query: "",
   region: "ALL",
   sort: "abs_pct",
@@ -17,7 +21,7 @@ const aliases = {
 
 const price = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 });
 const clock = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
 });
 
 const $ = (selector) => document.querySelector(selector);
@@ -40,13 +44,61 @@ function canonical(raw) {
   return aliases[value] ?? value;
 }
 
+// A delayed collection can still supply the same completed close. Limit its
+// use with a new mark to one day and stop at each region's next regular close.
+const DAY = 86_400_000;
+const REFRESH = 300_000;
+const marketClocks = Object.fromEntries(Object.entries({ US: "America/New_York", KR: "Asia/Seoul" })
+  .map(([region, timeZone]) => [region, new Intl.DateTimeFormat("en-US", {
+    timeZone, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", hourCycle: "h23",
+  })]));
+const newYorkTime = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+
+function lastCloseDay(at, region, settlement = false) {
+  const parts = Object.fromEntries(marketClocks[region].formatToParts(at).map(({ type, value }) => [type, value]));
+  let day = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day));
+  // The KRX collector waits five minutes after 15:30 for its daily bar.
+  const cutoff = region === "KR" ? (settlement ? 15 * 60 + 35 : 15 * 60 + 30) : 16 * 60;
+  if (Number(parts.hour) * 60 + Number(parts.minute) < cutoff) day -= DAY;
+  while ([0, 6].includes(new Date(day).getUTCDay())) day -= DAY;
+  return day;
+}
+
+function snapshotWindow(snapshot, now = Date.now()) {
+  const start = snapshot?.generatedAt;
+  const age = now - start;
+  if (!Number.isFinite(start) || age < 0 || age >= DAY) return { US: false, KR: false, historical: true };
+  const scheduledClose = snapshot.market?.open && snapshot.market.nextTransitionAt;
+  const nasdaqCutoff = snapshot.usRegularCloseLocal;
+  const crossedNasdaqClose = nasdaqCutoff && newYorkTime.format(now).replace(" ", "T") >= nasdaqCutoff;
+  const US = !crossedNasdaqClose && !(scheduledClose > start && scheduledClose <= now)
+    && lastCloseDay(start, "US") === lastCloseDay(now, "US");
+  const KR = lastCloseDay(start, "KR", true) === lastCloseDay(now, "KR");
+  return { US, KR, historical: age >= 3 * REFRESH || !US || !KR };
+}
+
+function visibleBrowserRows(availability, now) {
+  return state.browserRows.filter((row) => availability[row.region] && row.timestamp > now - REFRESH);
+}
+
+function currentRows(now = Date.now()) {
+  return [...(state.snapshot?.rows ?? []), ...visibleBrowserRows(snapshotWindow(state.snapshot, now), now)];
+}
+
+function displayKey(availability, browserCount) {
+  return [availability.US, availability.KR, availability.historical, browserCount].join("/");
+}
+
 async function binanceInstruments() {
   const cacheKey = "perpscope-binance-instruments-v1";
   try {
     const cached = JSON.parse(localStorage.getItem(cacheKey) ?? "null");
     if (cached?.expiresAt > Date.now() && Array.isArray(cached.items)) return cached.items;
   } catch { /* ignore a damaged local cache */ }
-  const response = await fetch("https://fapi.binance.com/fapi/v1/exchangeInfo");
+  const response = await fetch("https://fapi.binance.com/fapi/v1/exchangeInfo", { signal: AbortSignal.timeout(10_000) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const payload = await response.json();
   const items = (payload.symbols ?? []).filter((item) => item.contractType === "TRADIFI_PERPETUAL" && item.status === "TRADING" && ["EQUITY", "KR_EQUITY"].includes(item.underlyingType));
@@ -54,29 +106,36 @@ async function binanceInstruments() {
   return items;
 }
 
-async function mergeBrowserBinance(snapshot) {
-  if ((snapshot.rows ?? []).some((row) => row.exchange === "binance")) return snapshot;
+async function loadBrowserBinance(snapshot) {
+  const initial = snapshotWindow(snapshot);
+  if ((!initial.US && !initial.KR) || (snapshot.rows ?? []).some((row) => row.exchange === "binance")) return;
   try {
     const [instruments, pricesResponse] = await Promise.all([
       binanceInstruments(),
-      fetch("https://fapi.binance.com/fapi/v1/premiumIndex"),
+      fetch("https://fapi.binance.com/fapi/v1/premiumIndex", { signal: AbortSignal.timeout(10_000) }),
     ]);
     if (!pricesResponse.ok) throw new Error(`HTTP ${pricesResponse.status}`);
     const priceRows = await pricesResponse.json();
     const prices = new Map(priceRows.map((row) => [row.symbol, { price: Number(row.markPrice), time: Number(row.time) }]));
-    const directRows = instruments.flatMap((item) => {
+    const now = Date.now();
+    const availability = snapshotWindow(snapshot, now);
+    state.browserRows = instruments.flatMap((item) => {
       const stockSymbol = canonical(item.baseAsset);
       const catalogItem = snapshot.stockCatalog?.[stockSymbol];
       const quote = prices.get(item.symbol);
-      if (!catalogItem || !quote?.price) return [];
-      const closePrice = snapshot.unifiedCloses?.[stockSymbol] ?? null;
+      const region = item.underlyingType === "KR_EQUITY" ? "KR" : catalogItem?.region;
+      if (!availability[region] || !catalogItem || !(quote?.price > 0) || !Number.isFinite(quote.price)
+        || !Number.isFinite(quote.time) || quote.time < snapshot.generatedAt
+        || quote.time <= now - REFRESH || quote.time > now) return [];
+      const reference = snapshot.unifiedCloses?.[stockSymbol];
+      const closePrice = Number.isFinite(reference) && reference > 0 ? reference : null;
       const priceDifference = closePrice === null ? null : quote.price - closePrice;
       const deviationPct = closePrice === null ? null : (priceDifference / closePrice) * 100;
       return [{
         id: `binance:${item.symbol}`,
         stockSymbol,
         stockName: catalogItem.name,
-        region: item.underlyingType === "KR_EQUITY" ? "KR" : catalogItem.region,
+        region,
         exchange: "binance",
         venue: "Binance",
         contractSymbol: item.symbol,
@@ -86,24 +145,17 @@ async function mergeBrowserBinance(snapshot) {
         priceDifference,
         deviationPct,
         alert: deviationPct !== null && Math.abs(deviationPct) >= 20,
-        timestamp: quote.time || Date.now(),
+        timestamp: quote.time,
       }];
     });
-    snapshot.rows = [...snapshot.rows.filter((row) => row.exchange !== "binance"), ...directRows];
-    snapshot.activeVenues = new Set(snapshot.rows.map((row) => row.exchange)).size;
-    snapshot.referenceCoverage = snapshot.rows.filter((row) => row.closePrice !== null).length;
-    snapshot.alertCount = snapshot.rows.filter((row) => row.alert).length;
-    snapshot.errors = (snapshot.errors ?? []).filter((error) => !String(error).startsWith("Binance"));
   } catch (error) {
-    const message = `Binance 浏览器直连: ${error instanceof Error ? error.message : "读取失败"}`;
-    if (!(snapshot.errors ?? []).some((item) => String(item).startsWith("Binance"))) snapshot.errors = [...(snapshot.errors ?? []), message];
+    state.binanceError = `Binance 浏览器直连: ${error instanceof Error ? error.message : "读取失败"}`;
   }
-  return snapshot;
 }
 
-function groupsFromRows() {
+function groupsFromRows(rows = currentRows()) {
   const grouped = new Map();
-  for (const row of state.snapshot?.rows ?? []) grouped.set(row.stockSymbol, [...(grouped.get(row.stockSymbol) ?? []), row]);
+  for (const row of rows) grouped.set(row.stockSymbol, [...(grouped.get(row.stockSymbol) ?? []), row]);
   const normalized = state.query.trim().toLowerCase();
   return [...grouped.entries()]
     .map(([symbol, contracts]) => {
@@ -139,7 +191,7 @@ function groupsFromRows() {
 function contractLine(row) {
   const tone = direction(row.deviationPct);
   return `<div class="contract-line ${row.alert ? "alert" : ""}">
-    <span class="contract-cell"><strong>${escapeHtml(row.venue)}</strong><small>${escapeHtml(row.contractSymbol)}</small></span>
+    <span class="contract-cell"><strong>${escapeHtml(row.venue)}</strong><small>${escapeHtml(row.contractSymbol)}${Number.isFinite(row.timestamp) ? ` · ${clock.format(row.timestamp)}` : ""}</small></span>
     <strong class="numeric current-price">${price.format(row.currentPrice)}</strong>
     <strong class="numeric difference ${tone}">${signed(row.priceDifference)}</strong>
     <span class="deviation ${tone}">${row.alert ? "<b>警报</b>" : ""}<strong>${signed(row.deviationPct, "%")}</strong></span>
@@ -163,8 +215,12 @@ function groupCard(group, index) {
 
 function render() {
   if (!state.snapshot) return;
-  const groups = groupsFromRows();
-  const allRows = state.snapshot.rows ?? [];
+  const now = Date.now();
+  const availability = snapshotWindow(state.snapshot, now);
+  const browserRows = visibleBrowserRows(availability, now);
+  state.displayKey = displayKey(availability, browserRows.length);
+  const allRows = [...(state.snapshot.rows ?? []), ...browserRows];
+  const groups = groupsFromRows(allRows);
   const stockCount = new Set(allRows.map((row) => row.stockSymbol)).size;
   const alertStocks = new Set(allRows.filter((row) => row.alert).map((row) => row.stockSymbol)).size;
   const largest = [...allRows].filter((row) => row.deviationPct !== null).sort((a, b) => Math.abs(b.deviationPct) - Math.abs(a.deviationPct))[0];
@@ -172,24 +228,36 @@ function render() {
   $("#stock-count").textContent = stockCount;
   $("#contract-count").textContent = `${allRows.length} 个交易所合约`;
   $("#alert-count").textContent = alertStocks;
-  $("#alert-detail").textContent = `${state.snapshot.alertCount ?? 0} 个合约触发`;
-  $("#coverage").textContent = `${state.snapshot.referenceCoverage ?? 0}/${allRows.length}`;
-  $("#venue-count").textContent = `${state.snapshot.closeProvider ?? "Nasdaq / KRX"} · ${state.snapshot.activeVenues ?? 0} 个市场`;
-  $("#updated-at").textContent = `更新于 ${clock.format(state.snapshot.generatedAt)}`;
+  $("#alert-detail").textContent = `${allRows.filter((row) => row.alert).length} 个合约触发`;
+  $("#coverage").textContent = `${allRows.filter((row) => row.closePrice != null).length}/${allRows.length}`;
+  $("#venue-count").textContent = `${state.snapshot.closeProvider ?? "Nasdaq / KRX"} · ${new Set(allRows.map((row) => row.exchange)).size} 个市场`;
+  $("#venue-count").title = state.snapshot.closeAsOf ?? "";
+  const captured = Number.isFinite(state.snapshot.generatedAt) ? clock.format(state.snapshot.generatedAt) : "时间未知";
+  $("#updated-at").textContent = `快照 · ${captured} 北京时间`;
 
   const market = $("#market-status");
-  market.classList.toggle("open", Boolean(state.snapshot.market?.open));
-  market.innerHTML = `<span></span> ${escapeHtml(state.snapshot.market?.label ?? "美股时段未知")}`;
+  market.classList.toggle("open", !availability.historical && Boolean(state.snapshot.market?.open));
+  market.innerHTML = `<span></span> ${availability.historical ? "历史快照" : escapeHtml(state.snapshot.market?.label ?? "美股时段未知")}`;
 
   const hero = $("#hero-stat");
   hero.classList.toggle("negative", Boolean(largest && largest.deviationPct < 0));
-  hero.innerHTML = `<span>当前最大收盘偏离</span><strong>${largest ? signed(largest.deviationPct, "%") : "—"}</strong><small>${largest ? `${escapeHtml(largest.stockSymbol)} · ${escapeHtml(largest.venue)} · ${escapeHtml(largest.contractSymbol)}` : "等待行情数据"}</small>`;
+  hero.innerHTML = `<span>${availability.historical ? "所示行情最大收盘偏离" : "当前最大收盘偏离"}</span><strong>${largest ? signed(largest.deviationPct, "%") : "—"}</strong><small>${largest ? `${escapeHtml(largest.stockSymbol)} · ${escapeHtml(largest.venue)} · ${escapeHtml(largest.contractSymbol)}` : "等待行情数据"}</small>`;
 
   const notice = $("#notice");
-  if ((state.snapshot.errors ?? []).length) {
+  const errors = (state.snapshot.errors ?? []).filter((error) => !browserRows.length || !String(error).startsWith("Binance"));
+  if (state.binanceError) errors.push(state.binanceError);
+  if (state.loadError) errors.unshift(state.loadError);
+  if (availability.historical) {
+    notice.classList.remove("hidden");
+    notice.querySelector("strong").textContent = `历史快照 · ${captured} 北京时间`;
+    notice.querySelector("span").textContent = [
+      browserRows.length ? "币安补充报价仅采用仍适用的收盘基准，展开合约可查看报价时间。" : "所示报价、偏离及警报均为快照记录，等待新数据。",
+      state.loadError,
+    ].filter(Boolean).join(" ");
+  } else if (errors.length) {
     notice.classList.remove("hidden");
     notice.querySelector("strong").textContent = allRows.length ? "部分市场受限，已保留可用报价" : "行情源暂时不可用";
-    notice.querySelector("span").textContent = state.snapshot.errors.slice(0, 3).join("；");
+    notice.querySelector("span").textContent = errors.slice(0, 3).join("；");
   } else notice.classList.add("hidden");
 
   $("#rows").innerHTML = groups.length
@@ -198,22 +266,32 @@ function render() {
   $("#expand-all").textContent = groups.length && groups.every((group) => state.expanded.has(group.symbol)) ? "全部收起" : "全部展开";
 }
 
-async function load() {
+async function load(automatic = false) {
   if (state.loading) return;
   state.loading = true;
   $("#refresh").disabled = true;
   try {
-    const response = await fetch(`./data.json?t=${Date.now()}`, { cache: "no-store" });
+    const response = await fetch(`./data.json?t=${Date.now()}`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    state.snapshot = await response.json();
+    const snapshot = await response.json();
+    if (!Array.isArray(snapshot?.rows)) throw new Error("快照缺少合约数据");
+    const unchanged = state.snapshot?.generatedAt === snapshot.generatedAt;
+    if (!unchanged) state.browserRows = [];
+    state.snapshot = snapshot;
+    state.loadError = "";
+    state.binanceError = "";
     render();
-    state.snapshot = await mergeBrowserBinance(state.snapshot);
+    if (!(automatic === true && unchanged && snapshot.market?.open)) await loadBrowserBinance(snapshot);
     render();
   } catch (error) {
-    const notice = $("#notice");
-    notice.classList.remove("hidden");
-    notice.querySelector("strong").textContent = "行情数据暂时不可用";
-    notice.querySelector("span").textContent = error instanceof Error ? error.message : "读取失败";
+    state.loadError = `快照读取失败：${error instanceof Error ? error.message : "请稍后重试"}`;
+    if (state.snapshot) render();
+    else {
+      const notice = $("#notice");
+      notice.classList.remove("hidden");
+      notice.querySelector("strong").textContent = "行情数据暂时不可用";
+      notice.querySelector("span").textContent = state.loadError;
+    }
   } finally {
     state.loading = false;
     $("#refresh").disabled = false;
@@ -245,9 +323,12 @@ $("#refresh").addEventListener("click", load);
 
 setInterval(() => {
   if (!state.snapshot) return;
-  const age = Math.floor((Date.now() - state.snapshot.generatedAt) / 1000);
+  const now = Date.now();
+  const availability = snapshotWindow(state.snapshot, now);
+  if (displayKey(availability, visibleBrowserRows(availability, now).length) !== state.displayKey) render();
+  const age = Math.floor((now - state.snapshot.generatedAt) / 1000);
   const remaining = Math.max(0, 300 - age);
   $("#refresh-timer").textContent = remaining ? `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}` : "待更新";
 }, 1000);
-setInterval(() => { if (!state.snapshot?.market?.open) void load(); }, 300_000);
+setInterval(() => { void load(true); }, REFRESH);
 void load();

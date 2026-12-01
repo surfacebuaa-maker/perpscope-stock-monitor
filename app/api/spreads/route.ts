@@ -1,6 +1,7 @@
 import { STOCK_CATALOG, type StockRegion } from "@/lib/stock-catalog";
 import { activeHyperliquidMarkets } from "@/lib/hyperliquid-market.mjs";
 import { fetchKoreanCloses } from "@/lib/korean-market.mjs";
+import { fetchUsCloses } from "@/lib/us-close.mjs";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -28,6 +29,7 @@ type CloseResult = {
   closes: Map<string, number>;
   sources: Map<string, string>;
   asOf: string | null;
+  usRegularCloseLocal: string | null;
   errors: string[];
 };
 
@@ -69,10 +71,6 @@ const ALIASES: Record<string, string> = {
   WENSTOCK: "WEN",
 };
 
-const UNIFIED_CLOSE_SYMBOLS: Record<string, string> = {
-  BRKB: "BRK/B",
-};
-
 const DISCOVERY_TTL_MS = 60 * 60 * 1000;
 const SNAPSHOT_TTL_MS = 55 * 1000;
 const REQUEST_TIMEOUT_MS = 12_000;
@@ -95,10 +93,6 @@ function text(value: unknown): string {
 function number(value: unknown): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function marketNumber(value: unknown): number {
-  return number(text(value).replaceAll("$", "").replaceAll(",", "").replaceAll("%", "").trim());
 }
 
 function objectAt(value: unknown, key: string): JsonRecord {
@@ -387,65 +381,15 @@ async function fetchPrices(instruments: Instrument[]): Promise<{ quotes: Map<str
   return { quotes: byCanonical, errors };
 }
 
-async function fetchUnifiedCloses(marketOpen: boolean): Promise<CloseResult> {
-  const headers = {
-    "accept-language": "en-US,en;q=0.9",
-    origin: "https://www.nasdaq.com",
-    referer: "https://www.nasdaq.com/market-activity/stocks/screener",
-    "user-agent": "Mozilla/5.0",
-  };
-  const [stocks, etfs, korean] = await Promise.all([
-    attempt(
-      "Nasdaq 股票收盘价",
-      fetchJson("https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=10000&download=true", { headers }),
-    ),
-    attempt(
-      "Nasdaq ETF 收盘价",
-      fetchJson("https://api.nasdaq.com/api/screener/etf?tableonly=true&limit=10000&download=true", { headers }),
-    ),
-    fetchKoreanCloses({ catalog: STOCK_CATALOG, fetchJson }),
-  ]);
-
-  const stockData = objectAt(stocks.value, "data");
-  const etfEnvelope = objectAt(etfs.value, "data");
-  const etfData = objectAt(etfEnvelope, "data");
-  const marketRows = [
-    ...records(stockData.rows).map((row) => ({
-      symbol: text(row.symbol),
-      last: marketNumber(row.lastsale),
-      change: marketNumber(row.netchange),
-    })),
-    ...records(etfData.rows).map((row) => ({
-      symbol: text(row.symbol),
-      last: marketNumber(row.lastSalePrice),
-      change: marketNumber(row.netChange),
-    })),
-  ];
-
-  const byMarketSymbol = new Map<string, number>();
-  for (const row of marketRows) {
-    if (!row.symbol || row.last <= 0) continue;
-    const close = marketOpen ? row.last - row.change : row.last;
-    if (close > 0) byMarketSymbol.set(row.symbol.toUpperCase(), close);
-  }
-
-  const closes = new Map<string, number>(korean.closes);
-  const sources = new Map<string, string>(korean.sources);
-  for (const [canonical, catalogItem] of Object.entries(STOCK_CATALOG)) {
-    if (catalogItem.region !== "US" || catalogItem.name.includes("主题合约")) continue;
-    const marketSymbol = UNIFIED_CLOSE_SYMBOLS[canonical] ?? canonical;
-    const close = byMarketSymbol.get(marketSymbol);
-    if (close) {
-      closes.set(canonical, close);
-      sources.set(canonical, "Nasdaq");
-    }
-  }
-
+async function fetchUnifiedCloses(): Promise<CloseResult> {
+  const options = { catalog: STOCK_CATALOG, fetchJson };
+  const [us, korean] = await Promise.all([fetchUsCloses(options), fetchKoreanCloses(options)]);
   return {
-    closes,
-    sources,
-    asOf: [text(stockData.dataAsOf) || text(etfEnvelope.dataAsOf), korean.asOf].filter(Boolean).join(" · ") || null,
-    errors: [stocks.error, etfs.error, ...korean.errors].filter((value): value is string => Boolean(value)),
+    closes: new Map([...us.closes, ...korean.closes]),
+    sources: new Map([...us.sources, ...korean.sources]),
+    asOf: [us.asOf, korean.asOf].filter(Boolean).join(" · ") || null,
+    usRegularCloseLocal: us.usRegularCloseLocal,
+    errors: [...us.errors, ...korean.errors],
   };
 }
 
@@ -487,7 +431,7 @@ async function buildSnapshot(): Promise<JsonRecord> {
   const market = await marketState();
   const [{ quotes, errors }, closeResult] = await Promise.all([
     fetchPrices(discovery.instruments),
-    fetchUnifiedCloses(market.open),
+    fetchUnifiedCloses(),
   ]);
   const regions = new Map(discovery.instruments.map((item) => [item.canonical, item.region]));
 
@@ -533,6 +477,7 @@ async function buildSnapshot(): Promise<JsonRecord> {
     market,
     closeProvider: "Nasdaq / KRX",
     closeAsOf: closeResult.asOf,
+    usRegularCloseLocal: closeResult.usRegularCloseLocal,
     rows,
     venues: Object.values(EXCHANGE_LABELS),
     referenceCoverage: rows.filter((row) => row.closePrice !== null).length,
